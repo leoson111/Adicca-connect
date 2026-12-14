@@ -1,0 +1,217 @@
+// ADICCA Connect database schema. All timestamps are stored in UTC (timestamptz).
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  STAFF
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum Lifecycle {
+  CREATED
+  ACTIVE
+  ENDED
+  EXPIRED
+}
+
+enum ConnectionState {
+  WAITING_SENDER
+  SENDER_READY
+  CONNECTING
+  LIVE
+  RECONNECTING
+  DISCONNECTED
+  FAILED
+}
+
+enum Quality {
+  LOW
+  STANDARD
+  HIGH
+  MAX
+}
+
+enum TokenRole {
+  SENDER
+  VIEWER
+  OBS
+}
+
+enum ParticipantRole {
+  SENDER
+  VIEWER
+  OBS
+}
+
+model User {
+  id               String     @id @default(uuid(7)) @db.Uuid
+  name             String     @db.VarChar(100)
+  email            String     @unique @db.VarChar(254)
+  passwordHash     String     @map("password_hash")
+  role             UserRole   @default(STAFF)
+  status           UserStatus @default(ACTIVE)
+  failedLoginCount Int        @default(0) @map("failed_login_count")
+  lockedUntil      DateTime?  @map("locked_until") @db.Timestamptz(3)
+  lastLoginAt      DateTime?  @map("last_login_at") @db.Timestamptz(3)
+  createdAt        DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  sessions     CameraSession[] @relation("CreatedBy")
+  endedSessions CameraSession[] @relation("EndedBy")
+  authSessions AuthSession[]
+  auditLogs    AuditLog[]
+
+  @@index([role, status])
+  @@map("users")
+}
+
+model AuthSession {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash") @db.Char(64)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  ipAddress String?   @map("ip_address") @db.VarChar(64)
+  userAgent String?   @map("user_agent") @db.VarChar(400)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("auth_sessions")
+}
+
+model CameraSession {
+  id                 String          @id @default(uuid(7)) @db.Uuid
+  publicId           String          @unique @map("public_id") @db.VarChar(32)
+  sessionName        String          @map("session_name") @db.VarChar(100)
+  clientName         String?         @map("client_name") @db.VarChar(100)
+  internalReference  String?         @map("internal_reference") @db.VarChar(64)
+  createdById        String          @map("created_by") @db.Uuid
+  lifecycle          Lifecycle       @default(CREATED)
+  connectionState    ConnectionState @default(WAITING_SENDER) @map("connection_state")
+  requestedQuality   Quality         @default(STANDARD) @map("requested_quality")
+  microphoneEnabled  Boolean         @default(true) @map("microphone_enabled")
+  pinHash            String?         @map("pin_hash")
+  pinFailures        Int             @default(0) @map("pin_failures")
+  obsEnabled         Boolean         @default(false) @map("obs_enabled")
+  expiresAt          DateTime        @map("expires_at") @db.Timestamptz(3)
+  startedAt          DateTime?       @map("started_at") @db.Timestamptz(3)
+  endedAt            DateTime?       @map("ended_at") @db.Timestamptz(3)
+  endedById          String?         @map("ended_by") @db.Uuid
+  endReason          String?         @map("end_reason") @db.VarChar(40)
+  maximumDurationSec Int             @map("maximum_duration")
+  remarks            String?         @db.VarChar(1000)
+  senderDevice       Json?           @map("sender_device")
+  lastStats          Json?           @map("last_stats")
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  createdBy    User                 @relation("CreatedBy", fields: [createdById], references: [id])
+  endedBy      User?                @relation("EndedBy", fields: [endedById], references: [id])
+  tokens       SessionToken[]
+  participants SessionParticipant[]
+  events       SessionEvent[]
+
+  @@index([createdById, createdAt])
+  @@index([lifecycle])
+  @@index([expiresAt])
+  @@index([createdAt])
+  @@map("sessions")
+}
+
+model SessionToken {
+  id         String    @id @default(uuid(7)) @db.Uuid
+  sessionId  String    @map("session_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash") @db.Char(64)
+  role       TokenRole
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz(3)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(3)
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz(3)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  session CameraSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, role])
+  @@map("session_tokens")
+}
+
+model SessionParticipant {
+  id               String          @id @default(uuid(7)) @db.Uuid
+  sessionId        String          @map("session_id") @db.Uuid
+  participantRole  ParticipantRole @map("participant_role")
+  userId           String?         @map("user_id") @db.Uuid
+  deviceType       String?         @map("device_type") @db.VarChar(32)
+  browser          String?         @db.VarChar(64)
+  os               String?         @db.VarChar(64)
+  connectionType   String?         @map("connection_type") @db.VarChar(16)
+  actualResolution String?         @map("actual_resolution") @db.VarChar(20)
+  connectedAt      DateTime        @default(now()) @map("connected_at") @db.Timestamptz(3)
+  disconnectedAt   DateTime?       @map("disconnected_at") @db.Timestamptz(3)
+  disconnectReason String?         @map("disconnect_reason") @db.VarChar(40)
+  connectionStatus String          @default("connected") @map("connection_status") @db.VarChar(20)
+
+  session CameraSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, connectedAt])
+  @@index([connectedAt])
+  @@map("session_participants")
+}
+
+model SessionEvent {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  sessionId        String   @map("session_id") @db.Uuid
+  eventType        String   @map("event_type") @db.VarChar(40)
+  eventDescription String?  @map("event_description") @db.VarChar(400)
+  actor            String   @default("SYSTEM") @db.VarChar(16)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  session CameraSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@index([createdAt])
+  @@map("session_events")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  userId     String?  @map("user_id") @db.Uuid
+  action     String   @db.VarChar(60)
+  targetType String?  @map("target_type") @db.VarChar(40)
+  targetId   String?  @map("target_id") @db.VarChar(64)
+  result     String   @default("SUCCESS") @db.VarChar(10)
+  ipAddress  String?  @map("ip_address") @db.VarChar(64)
+  userAgent  String?  @map("user_agent") @db.VarChar(400)
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@index([targetType, targetId])
+  @@map("audit_logs")
+}
+
+model SystemSetting {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  settingKey   String   @unique @map("setting_key") @db.VarChar(64)
+  settingValue Json     @map("setting_value")
+  updatedById  String?  @map("updated_by") @db.Uuid
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("system_settings")
+}

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Upgrade to the latest code. Rollback: git checkout <previous-tag-or-commit> && ./scripts/update.sh
+# Upgrade to the latest code: backup, pull, rebuild, migrate (on app start).
+# Rollback: ./scripts/update.sh <commit-or-tag>   (restore the pre-upgrade backup if a migration must be undone)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PREV="$(git rev-parse HEAD)"
-git pull --ff-only
+./scripts/backup.sh
+if [ -n "${1:-}" ]; then git fetch --all --tags && git checkout "$1"; else git pull --ff-only; fi
 if ! docker compose up -d --build; then
-  echo "Build failed, rolling back to $PREV"; git checkout "$PREV"; docker compose up -d --build
+  echo "Update failed, rolling back to $PREV"; git checkout "$PREV"; docker compose up -d --build
 fi
 docker compose ps
-echo "Note: active sessions are kept in memory and end when the app restarts."
+echo "Previous version: $PREV"

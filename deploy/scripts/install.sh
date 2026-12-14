@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 : "${APP_DOMAIN:?set APP_DOMAIN}"; : "${TURN_DOMAIN:?set TURN_DOMAIN}"; : "${LETSENCRYPT_EMAIL:?set LETSENCRYPT_EMAIL}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-$LETSENCRYPT_EMAIL}"
 PUBLIC_IP="${PUBLIC_IP:-$(curl -4 -fsS https://api.ipify.org || hostname -I | awk '{print $1}')}"
 
 echo "==> Installing Docker and firewall"
@@ -24,6 +25,7 @@ ufw --force enable
 echo "==> Writing .env"
 if [ ! -f .env ]; then
   ADMIN_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
+  POSTGRES_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
   TURN_SECRET="$(head -c 48 /dev/urandom | base64 | tr -d '/+=')"
   cat > .env <<ENV
 APP_DOMAIN=${APP_DOMAIN}
@@ -32,7 +34,9 @@ PUBLIC_IP=${PUBLIC_IP}
 LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL}
 PUBLIC_URL=https://${APP_DOMAIN}
 ORGANIZATION_NAME=${ORGANIZATION_NAME:-ADICCA}
-ADMIN_PASSWORD=${ADMIN_PASSWORD}
+SUPER_ADMIN_EMAIL=${ADMIN_EMAIL}
+SUPER_ADMIN_PASSWORD=${ADMIN_PASSWORD}
+POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 TURN_SECRET=${TURN_SECRET}
 STUN_URLS=stun:${TURN_DOMAIN}:3478
 TURN_URLS=turn:${TURN_DOMAIN}:3478?transport=udp,turn:${TURN_DOMAIN}:3478?transport=tcp,turns:${TURN_DOMAIN}:443?transport=tcp
@@ -62,6 +66,11 @@ cat > /etc/cron.d/adicca-connect-certs <<CRON
 17 3,15 * * * root docker run --rm -v /etc/letsencrypt:/etc/letsencrypt -v $(pwd)/data/certbot-www:/var/www/certbot certbot/certbot renew --webroot -w /var/www/certbot --quiet && cd $(pwd) && docker compose exec -T nginx nginx -s reload && docker compose restart coturn
 CRON
 
+echo "==> Daily database backup (03:30, keeps 14 daily + 8 weekly)"
+cat > /etc/cron.d/adicca-connect-backup <<CRON
+30 3 * * * root $(pwd)/scripts/backup.sh >> /var/log/adicca-connect-backup.log 2>&1
+CRON
+
 echo "==> Starting"
 docker compose up -d --build
 sleep 5
@@ -69,6 +78,7 @@ docker compose ps
 echo
 echo "============================================================"
 echo " ADICCA Connect is running at https://${APP_DOMAIN}/admin"
-echo " Admin password: ${ADMIN_PASSWORD}"
+echo " Sign in as:     ${SUPER_ADMIN_EMAIL}"
+echo " Password:       ${SUPER_ADMIN_PASSWORD}"
 echo " (stored in $(pwd)/.env)"
 echo "============================================================"

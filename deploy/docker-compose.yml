@@ -4,6 +4,23 @@
 name: adicca-connect
 
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: adicca
+      POSTGRES_USER: adicca
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+      - ./data/backups:/backups
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U adicca -d adicca"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   app:
     build: ..
     image: adicca-connect:latest
@@ -13,11 +30,14 @@ services:
       HOST: 0.0.0.0
       PORT: 8080
       TRUST_PROXY: "true"
+      DATABASE_URL: postgresql://adicca:${POSTGRES_PASSWORD}@db:5432/adicca
+    depends_on:
+      db: { condition: service_healthy }
     ports:
       - "127.0.0.1:8080:8080"   # only nginx (on the host) can reach it
     restart: unless-stopped
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: [/tmp, /home/node]
     security_opt: [no-new-privileges:true]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]

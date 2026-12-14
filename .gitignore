@@ -5,3 +5,4 @@ dist/
 deploy/certs/
 deploy/data/
 .trial-admin-password
+server/src/generated/

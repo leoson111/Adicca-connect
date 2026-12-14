@@ -1,155 +1,125 @@
-import type { FastifyInstance } from 'fastify';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
-import { HEARTBEAT_TIMEOUT_MS, type ClientMessage, type ConnectionState, type Role, type ServerMessage } from '../../shared/protocol.js';
-import { MAX_PIN_FAILURES, SessionStore, publicInfo, type Session } from './sessions.js';
+import { HEARTBEAT_TIMEOUT_MS, RECEIVER_ROLES, type ClientMessage, type ConnectionState, type ReceiverRole, type Role, type ServerMessage } from '../../shared/protocol.js';
+import { MAX_PIN_FAILURES, SessionService, publicInfo, type LiveSession } from './sessions.js';
 import { sha256 } from './crypto.js';
 import type { Config } from './config.js';
+import type { AuthUser } from './auth.js';
 import { iceServersFor } from './turn.js';
 
 const desc = z.object({ type: z.enum(['offer', 'answer', 'pranswer', 'rollback']), sdp: z.string().max(60_000).optional() });
 const cand = z.object({ candidate: z.string().max(2000).optional(), sdpMid: z.string().max(64).nullable().optional(), sdpMLineIndex: z.number().int().nullable().optional(), usernameFragment: z.string().max(256).nullable().optional() });
-const quality = z.enum(['low', 'standard', 'high', 'max']);
 const num = z.number().finite().optional();
+const receiver = z.enum(['viewer', 'obs']);
 
 const clientMessage = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('join'), sessionId: z.string().min(10).max(64), token: z.string().min(20).max(128), pin: z.string().max(12).optional(),
+  z.object({ type: z.literal('join'), sessionId: z.string().min(10).max(32), token: z.string().min(20).max(128).optional(), pin: z.string().max(12).optional(),
     device: z.object({ type: z.string().max(32), browser: z.string().max(64), os: z.string().max(64) }).optional() }),
   z.object({ type: z.literal('ready') }),
   z.object({ type: z.literal('stopped') }),
-  z.object({ type: z.literal('signal'), gen: z.number().int().min(0).max(1e9), description: desc.optional(), candidate: cand.nullable().optional() }),
+  z.object({ type: z.literal('signal'), gen: z.number().int().min(0).max(1e9), to: receiver.optional(), description: desc.optional(), candidate: cand.nullable().optional() }),
   z.object({ type: z.literal('conn'), state: z.enum(['connecting', 'live', 'reconnecting', 'failed']) }),
   z.object({ type: z.literal('stats'), stats: z.object({ width: num, height: num, fps: num, bitrateKbps: num, rttMs: num, packetLossPct: num,
     connectionType: z.enum(['direct', 'relay', 'unknown']).optional(), pcState: z.string().max(32).optional() }) }),
-  z.object({ type: z.literal('request-quality'), quality }),
+  z.object({ type: z.literal('request-quality'), quality: z.enum(['low', 'standard', 'high', 'max']) }),
+  z.object({ type: z.literal('request-scale'), factor: z.number().min(1).max(8) }),
   z.object({ type: z.literal('request-restart') }),
   z.object({ type: z.literal('ping') }),
 ]);
 
-interface Peer { ws: WebSocket; role: Role; session: Session; lastSeen: number }
-interface Room { sender?: Peer; viewer?: Peer }
+interface Peer { ws: WebSocket; role: Role; session: LiveSession; lastSeen: number; participantId?: string; conn?: string }
+type Room = Partial<Record<Role, Peer>>;
 
 const SENDER_ONLY = new Set(['ready', 'stopped']);
-const VIEWER_ONLY = new Set(['conn', 'stats', 'request-quality', 'request-restart']);
+const RECEIVER_ONLY = new Set(['conn', 'stats', 'request-quality', 'request-scale', 'request-restart']);
+const ACTOR: Record<Role, 'SENDER' | 'VIEWER' | 'OBS'> = { sender: 'SENDER', viewer: 'VIEWER', obs: 'OBS' };
 
 export class SignallingHub {
   private rooms = new Map<string, Room>();
 
-  constructor(private store: SessionStore, private config: Config, private log: FastifyInstance['log']) {}
+  constructor(
+    private sessions: SessionService,
+    private config: Config,
+    private org: () => Promise<string>,
+    private log: { info: (o: object, m: string) => void; warn: (o: object, m: string) => void },
+  ) {}
 
   private send(ws: WebSocket | undefined, msg: ServerMessage) {
     if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
   }
-
+  private broadcast(id: string, msg: ServerMessage, except?: Role) {
+    const r = this.rooms.get(id);
+    if (!r) return;
+    for (const role of ['sender', 'viewer', 'obs'] as Role[]) if (role !== except) this.send(r[role]?.ws, msg);
+  }
   private room(id: string) {
     let r = this.rooms.get(id);
     if (!r) { r = {}; this.rooms.set(id, r); }
     return r;
   }
 
-  private setState(s: Session, state: ConnectionState) {
-    if (s.connectionState === state) return;
-    s.connectionState = state;
-    this.store.event(s, `state:${state}`);
-    const r = this.rooms.get(s.id);
-    const msg: ServerMessage = { type: 'state', connectionState: state, lifecycle: s.lifecycle };
-    this.send(r?.sender?.ws, msg);
-    this.send(r?.viewer?.ws, msg);
+  private setState(s: LiveSession, state: ConnectionState) {
+    if (!this.sessions.setState(s, state)) return;
+    this.sessions.event(s, `state:${state}`);
+    this.broadcast(s.publicId, { type: 'state', connectionState: state, lifecycle: s.lifecycle });
   }
 
-  /** Recompute connection state from who is present and ready. "Live" is only set by the viewer's media report. */
-  private recompute(s: Session) {
-    const r = this.rooms.get(s.id) ?? {};
-    if (!r.sender) {
+  /** Recompute connection state from presence. "Live" is only set by a receiver's media report. */
+  private recompute(s: LiveSession) {
+    const r = this.rooms.get(s.publicId) ?? {};
+    const receivers = RECEIVER_ROLES.filter((x) => r[x]);
+    if (!r.sender || !s.senderReady) {
+      s.liveReceivers.clear();
       this.setState(s, s.startedAt ? 'disconnected' : 'waiting_sender');
-    } else if (!s.senderReady) {
-      this.setState(s, s.startedAt ? 'disconnected' : 'waiting_sender');
-    } else if (!r.viewer) {
+    } else if (receivers.length === 0) {
+      s.liveReceivers.clear();
       this.setState(s, 'sender_ready');
-    } else if (s.connectionState !== 'live' && s.connectionState !== 'reconnecting') {
+    } else if (s.liveReceivers.size > 0) {
+      this.setState(s, 'live');
+    } else if (s.connectionState !== 'reconnecting' && s.connectionState !== 'failed') {
       this.setState(s, 'connecting');
     }
   }
 
-  private maybeStart(s: Session) {
-    const r = this.rooms.get(s.id);
-    if (r?.sender && r.viewer && s.senderReady) {
-      this.send(r.sender.ws, { type: 'start' });
-      this.recompute(s);
+  private maybeStart(s: LiveSession, only?: ReceiverRole) {
+    const r = this.rooms.get(s.publicId);
+    if (!r?.sender || !s.senderReady) return;
+    for (const role of RECEIVER_ROLES) {
+      if (r[role] && (!only || only === role)) this.send(r.sender.ws, { type: 'start', peer: role });
     }
+    this.recompute(s);
   }
 
-  handle(ws: WebSocket, ip: string) {
+  handle(ws: WebSocket, ip: string, user: AuthUser | null) {
     let peer: Peer | null = null;
-    let tokens = 30; // simple token bucket: 30 burst, 15/s refill
+    let joining = false;
+    let tokens = 40; // token bucket: 40 burst, 20/s refill
     let last = Date.now();
-    const joinTimer = setTimeout(() => { if (!peer) ws.close(4001, 'join timeout'); }, 10_000);
+    const joinTimer = setTimeout(() => { if (!peer) ws.close(4001, 'join timeout'); }, 15_000);
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       const now = Date.now();
-      tokens = Math.min(30, tokens + ((now - last) / 1000) * 15);
+      tokens = Math.min(40, tokens + ((now - last) / 1000) * 20);
       last = now;
       if (tokens < 1) { this.send(ws, { type: 'error', code: 'rate_limited', message: 'Too many messages' }); return; }
       tokens -= 1;
 
-      let parsed: ClientMessage;
+      let m: ClientMessage;
       try {
         const r = clientMessage.safeParse(JSON.parse(raw.toString()));
         if (!r.success) throw new Error('invalid');
-        parsed = r.data as ClientMessage;
+        m = r.data as ClientMessage;
       } catch {
         this.send(ws, { type: 'error', code: 'bad_message', message: 'Invalid message' });
         return;
       }
 
-      if (parsed.type === 'ping') { if (peer) peer.lastSeen = now; this.send(ws, { type: 'pong' }); return; }
+      if (m.type === 'ping') { if (peer) peer.lastSeen = now; this.send(ws, { type: 'pong' }); return; }
 
-      if (parsed.type === 'join') {
-        if (peer) return; // a socket joins once
-        const auth = this.store.authorize(parsed.sessionId, parsed.token);
-        if (!auth) {
-          this.log.info({ ip }, 'signalling join rejected');
-          this.send(ws, { type: 'error', code: 'invalid_link', message: 'This link is invalid or has expired.' });
-          ws.close(4003, 'invalid');
-          return;
-        }
-        const { session, role } = auth;
-        if (role === 'sender' && session.pinHash) {
-          if (session.pinFailures >= MAX_PIN_FAILURES) {
-            this.send(ws, { type: 'error', code: 'pin_locked', message: 'Too many wrong PIN attempts. Ask for a new invitation.' });
-            ws.close(4003, 'pin locked');
-            return;
-          }
-          if (!parsed.pin) { this.send(ws, { type: 'error', code: 'pin_required', message: 'Enter the PIN you were given.' }); return; }
-          if (sha256(`${session.id}:${parsed.pin}`) !== session.pinHash) {
-            session.pinFailures += 1;
-            this.store.event(session, 'pin_failed');
-            this.send(ws, { type: 'error', code: session.pinFailures >= MAX_PIN_FAILURES ? 'pin_locked' : 'pin_invalid', message: 'That PIN is not correct.' });
-            return;
-          }
-        }
-        clearTimeout(joinTimer);
-        const room = this.room(session.id);
-        const existing = room[role];
-        if (existing) {
-          // Same role re-joining (page refresh or second tab): newest wins.
-          this.send(existing.ws, { type: 'error', code: 'role_conflict', message: 'This link was opened somewhere else.' });
-          existing.ws.close(4009, 'replaced');
-          if (role === 'sender') session.senderReady = false; // never resume sharing without a new press
-        }
-        peer = { ws, role, session, lastSeen: now };
-        room[role] = peer;
-        if (role === 'sender' && parsed.device) session.senderDevice = parsed.device;
-        this.store.event(session, `${role}_joined`, parsed.device ? `${parsed.device.type} ${parsed.device.browser}` : undefined);
-        const other = role === 'sender' ? room.viewer : room.sender;
-        this.send(ws, {
-          type: 'joined', role, session: publicInfo(session, this.config.ORGANIZATION_NAME),
-          iceServers: iceServersFor(this.config, session.id),
-          peerPresent: Boolean(other), peerReady: role === 'viewer' && session.senderReady,
-        });
-        this.send(other?.ws, { type: 'peer-joined', role });
-        this.recompute(session);
-        if (role === 'viewer') this.maybeStart(session);
+      if (m.type === 'join') {
+        if (peer || joining) return;
+        joining = true;
+        try { await this.join(ws, ip, user, m, (p) => { peer = p; clearTimeout(joinTimer); }); } finally { joining = false; }
         return;
       }
 
@@ -157,48 +127,65 @@ export class SignallingHub {
       peer.lastSeen = now;
       const s = peer.session;
       if (s.lifecycle === 'ended' || s.lifecycle === 'expired') return;
-      if (SENDER_ONLY.has(parsed.type) && peer.role !== 'sender') return;
-      if (VIEWER_ONLY.has(parsed.type) && peer.role !== 'viewer') return;
-      const room = this.room(s.id);
-      const other = peer.role === 'sender' ? room.viewer : room.sender;
+      if (SENDER_ONLY.has(m.type) && peer.role !== 'sender') return;
+      if (RECEIVER_ONLY.has(m.type) && peer.role === 'sender') return;
+      if (m.type === 'request-quality' && peer.role !== 'viewer') return;
+      const room = this.room(s.publicId);
 
-      switch (parsed.type) {
+      switch (m.type) {
         case 'ready':
           s.senderReady = true;
-          this.store.event(s, 'sharing_started');
-          this.send(room.viewer?.ws, { type: 'peer-ready' });
+          this.sessions.event(s, 'sharing_started', undefined, 'SENDER');
+          this.broadcast(s.publicId, { type: 'peer-ready' }, 'sender');
           this.recompute(s);
           this.maybeStart(s);
           break;
         case 'stopped':
           s.senderReady = false;
-          this.store.event(s, 'sharing_stopped');
-          this.send(room.viewer?.ws, { type: 'peer-stopped' });
-          if (s.connectionState === 'live' || s.connectionState === 'connecting' || s.connectionState === 'reconnecting') this.setState(s, 'disconnected');
+          this.sessions.event(s, 'sharing_stopped', 'Stopped by the guest', 'SENDER');
+          this.broadcast(s.publicId, { type: 'peer-stopped' }, 'sender');
           this.recompute(s);
           break;
         case 'signal':
-          // Relay only within this session's room, only to the other role.
-          this.send(other?.ws, { type: 'signal', gen: parsed.gen, description: parsed.description, candidate: parsed.candidate });
-          break;
-        case 'conn':
-          if (parsed.state === 'live') {
-            if (!s.startedAt) { s.startedAt = now; s.lifecycle = 'active'; }
-            this.setState(s, 'live');
-          } else if (s.senderReady) {
-            this.setState(s, parsed.state === 'connecting' ? 'connecting' : parsed.state);
+          // Only within this session's room. Sender addresses one receiver; receivers only reach the sender.
+          if (peer.role === 'sender') {
+            if (m.to) this.send(room[m.to]?.ws, { type: 'signal', gen: m.gen, from: 'sender', description: m.description, candidate: m.candidate });
+          } else {
+            this.send(room.sender?.ws, { type: 'signal', gen: m.gen, from: peer.role, description: m.description, candidate: m.candidate });
           }
           break;
-        case 'stats':
-          s.lastStats = { ...parsed.stats, at: now };
+        case 'conn':
+          if (m.state === 'live') {
+            s.liveReceivers.add(peer.role);
+            this.sessions.markStarted(s, now);
+            this.setState(s, 'live');
+            if (peer.participantId) this.sessions.participantUpdate(peer.participantId, { connectionStatus: 'live' });
+          } else {
+            s.liveReceivers.delete(peer.role);
+            if (s.senderReady && s.liveReceivers.size === 0) this.setState(s, m.state);
+            if (m.state === 'failed') this.sessions.event(s, 'connection_failed', peer.role, ACTOR[peer.role]);
+          }
           break;
+        case 'stats': {
+          const st = m.stats;
+          if (peer.role === 'viewer') this.sessions.saveStats(s, st);
+          const conn = `${st.connectionType ?? ''}|${st.width ?? ''}x${st.height ?? ''}`;
+          if (peer.participantId && conn !== peer.conn) {
+            peer.conn = conn;
+            this.sessions.participantUpdate(peer.participantId, { connectionType: st.connectionType, actualResolution: st.width ? `${st.width}x${st.height}` : undefined });
+          }
+          break;
+        }
         case 'request-quality':
-          s.quality = parsed.quality;
-          this.store.event(s, 'quality_requested', parsed.quality);
-          this.send(room.sender?.ws, { type: 'quality', quality: parsed.quality });
+          this.sessions.setQuality(s, m.quality);
+          this.sessions.event(s, 'quality_requested', m.quality, 'VIEWER');
+          this.send(room.sender?.ws, { type: 'quality', quality: m.quality });
+          break;
+        case 'request-scale':
+          this.send(room.sender?.ws, { type: 'scale', peer: peer.role as ReceiverRole, factor: m.factor });
           break;
         case 'request-restart':
-          if (room.sender && s.senderReady) this.send(room.sender.ws, { type: 'restart' });
+          if (room.sender && s.senderReady) this.send(room.sender.ws, { type: 'restart', peer: peer.role as ReceiverRole });
           break;
       }
     });
@@ -206,49 +193,110 @@ export class SignallingHub {
     ws.on('close', () => {
       clearTimeout(joinTimer);
       if (!peer) return;
-      const room = this.rooms.get(peer.session.id);
-      if (room && room[peer.role] === peer) {
-        delete room[peer.role];
-        const s = peer.session;
-        this.store.event(s, `${peer.role}_left`);
-        const other = peer.role === 'sender' ? room.viewer : room.sender;
-        this.send(other?.ws, { type: 'peer-left', role: peer.role });
-        if (peer.role === 'sender') s.senderReady = false;
+      const p: Peer = peer;
+      const room = this.rooms.get(p.session.publicId);
+      if (p.participantId) this.sessions.participantLeft(p.participantId, 'closed');
+      if (room && room[p.role] === p) {
+        delete room[p.role];
+        const s = p.session;
+        this.sessions.event(s, `${p.role}_left`, undefined, ACTOR[p.role]);
+        this.broadcast(s.publicId, { type: 'peer-left', role: p.role });
+        if (p.role === 'sender') s.senderReady = false;
+        else s.liveReceivers.delete(p.role);
         if (s.lifecycle !== 'ended' && s.lifecycle !== 'expired') this.recompute(s);
-        if (!room.sender && !room.viewer) this.rooms.delete(s.id);
+        if (!room.sender && !room.viewer && !room.obs) { this.rooms.delete(s.publicId); this.sessions.evict(s.publicId); }
       }
     });
+  }
+
+  private async join(ws: WebSocket, ip: string, user: AuthUser | null, m: Extract<ClientMessage, { type: 'join' }>, bind: (p: Peer) => void) {
+    let auth: { session: LiveSession; role: Role } | null = null;
+    if (m.token) auth = await this.sessions.authorizeToken(m.sessionId, m.token);
+    else if (user) {
+      // Signed-in staff may view sessions they own; Super Administrators may view any session.
+      const s = await this.sessions.getLive(m.sessionId);
+      if (s && this.sessions.isJoinable(s) && this.sessions.canAccess(user, s)) auth = { session: s, role: 'viewer' };
+    }
+    if (!auth) {
+      this.log.info({ ip }, 'signalling join rejected');
+      this.send(ws, { type: 'error', code: 'invalid_link', message: 'This link is invalid or has expired.' });
+      ws.close(4003, 'invalid');
+      return;
+    }
+    const { session, role } = auth;
+    if (role === 'sender' && session.pinHash) {
+      if (session.pinFailures >= MAX_PIN_FAILURES) {
+        this.send(ws, { type: 'error', code: 'pin_locked', message: 'Too many wrong PIN attempts. Ask for a new invitation.' });
+        ws.close(4003, 'pin locked');
+        return;
+      }
+      if (!m.pin) { this.send(ws, { type: 'error', code: 'pin_required', message: 'Enter the PIN you were given.' }); return; }
+      if (sha256(`${session.publicId}:${m.pin}`) !== session.pinHash) {
+        await this.sessions.pinFailed(session);
+        this.sessions.event(session, 'pin_failed', undefined, 'SENDER');
+        this.send(ws, { type: 'error', code: session.pinFailures >= MAX_PIN_FAILURES ? 'pin_locked' : 'pin_invalid', message: 'That PIN is not correct.' });
+        return;
+      }
+    }
+    if (ws.readyState !== ws.OPEN) return;
+    const room = this.room(session.publicId);
+    const existing = room[role];
+    if (existing) {
+      // Same role re-joining (page refresh or another tab): newest wins.
+      this.send(existing.ws, { type: 'error', code: 'role_conflict', message: 'This link was opened somewhere else.' });
+      existing.ws.close(4009, 'replaced');
+      if (role === 'sender') session.senderReady = false; // never resume sharing without a new press
+      else session.liveReceivers.delete(role);
+    }
+    const peer: Peer = { ws, role, session, lastSeen: Date.now() };
+    room[role] = peer;
+    bind(peer);
+    if (role === 'sender' && m.device) this.sessions.saveSenderDevice(session, m.device);
+    this.sessions.participantJoined(session, role, m.device, m.token ? undefined : user?.id).then((id) => { peer.participantId = id; }).catch(() => {});
+    this.sessions.event(session, `${role}_joined`, m.device ? `${m.device.type}, ${m.device.browser}, ${m.device.os}` : user && !m.token ? user.name : undefined, ACTOR[role]);
+    const peers = (['sender', 'viewer', 'obs'] as Role[]).filter((r) => r !== role && room[r]);
+    this.send(ws, {
+      type: 'joined', role, session: publicInfo(session, await this.org()), iceServers: iceServersFor(this.config, session.publicId),
+      peers, senderReady: session.senderReady,
+    });
+    this.broadcast(session.publicId, { type: 'peer-joined', role }, role);
+    this.recompute(session);
+    if (role !== 'sender') this.maybeStart(session, role);
   }
 
   /** Close sockets that missed heartbeats. */
   sweep(now = Date.now()) {
     for (const room of this.rooms.values()) {
-      for (const p of [room.sender, room.viewer]) {
-        if (p && now - p.lastSeen > HEARTBEAT_TIMEOUT_MS) p.ws.terminate();
-      }
+      for (const p of Object.values(room)) if (p && now - p.lastSeen > HEARTBEAT_TIMEOUT_MS) p.ws.terminate();
     }
   }
 
-  endSession(s: Session, reason: 'ended_by_staff' | 'expired' | 'max_duration' | 'revoked') {
-    const room = this.rooms.get(s.id);
+  endSession(publicId: string, reason: 'ended_by_staff' | 'expired' | 'max_duration' | 'revoked') {
+    const room = this.rooms.get(publicId);
     if (!room) return;
-    for (const p of [room.sender, room.viewer]) {
+    for (const p of Object.values(room)) {
       if (!p) continue;
       this.send(p.ws, { type: 'session-ended', reason });
       p.ws.close(4000, 'session ended');
     }
-    this.rooms.delete(s.id);
+    this.rooms.delete(publicId);
   }
 
-  /** Disconnect one role (used after token rotation). */
-  kick(s: Session, role: Role) {
-    const p = this.rooms.get(s.id)?.[role];
+  /** Disconnect one role (after token rotation or OBS revocation). */
+  kick(publicId: string, role: Role) {
+    const p = this.rooms.get(publicId)?.[role];
     if (p) { this.send(p.ws, { type: 'session-ended', reason: 'revoked' }); p.ws.close(4003, 'revoked'); }
+  }
+
+  presence(publicId: string): Role[] {
+    const r = this.rooms.get(publicId);
+    return r ? (Object.keys(r) as Role[]).filter((k) => r[k]) : [];
   }
 
   activeSockets() {
     let n = 0;
-    for (const r of this.rooms.values()) n += (r.sender ? 1 : 0) + (r.viewer ? 1 : 0);
+    for (const r of this.rooms.values()) n += Object.values(r).filter(Boolean).length;
     return n;
   }
+  activeRooms() { return this.rooms.size; }
 }

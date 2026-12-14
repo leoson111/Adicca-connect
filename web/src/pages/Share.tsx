@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { Camera, Mic, MicOff, ShieldCheck, Square, SwitchCamera, Video } from 'lucide-react';
-import { QUALITY_PRESETS, type PublicSessionInfo, type QualityPreset, type ServerMessage } from '../../../shared/protocol';
+import { Camera, Mic, MicOff, Radio, ShieldCheck, Square, SwitchCamera, Video } from 'lucide-react';
+import { QUALITY_PRESETS, type PublicSessionInfo, type QualityPreset, type ReceiverRole, type ServerMessage } from '../../../shared/protocol';
 import { SignalClient, type SocketStatus } from '../lib/signalling';
 import { takeToken } from '../lib/token';
 import { deviceInfo, mediaErrorMessage } from '../lib/device';
@@ -10,6 +10,18 @@ import { Button, Logo, inputCls } from '../components/ui';
 
 type Phase = 'connecting' | 'pin' | 'ready' | 'invalid' | 'ended';
 const RESTART_DELAYS = [0, 2000, 4000, 8000, 16000, 30000];
+
+/** One outgoing peer connection per receiver (staff viewer, OBS). */
+interface Link {
+  pc: RTCPeerConnection;
+  gen: number;
+  pending: RTCIceCandidateInit[];
+  restartCount: number;
+  restartTimer?: number;
+  discTimer?: number;
+  relayOnly: boolean;
+  scale: number;
+}
 
 export default function SharePage() {
   const { id = '' } = useParams();
@@ -23,8 +35,8 @@ export default function SharePage() {
   const [hasPreview, setHasPreview] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [viewerPresent, setViewerPresent] = useState(false);
-  const [live, setLive] = useState(false);
+  const [present, setPresent] = useState<Record<ReceiverRole, boolean>>({ viewer: false, obs: false });
+  const [connected, setConnected] = useState<Record<ReceiverRole, boolean>>({ viewer: false, obs: false });
   const [quality, setQuality] = useState<QualityPreset>('standard');
   const [cams, setCams] = useState<MediaDeviceInfo[]>([]);
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
@@ -34,30 +46,26 @@ export default function SharePage() {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const links = useRef(new Map<ReceiverRole, Link>());
   const genRef = useRef(0);
-  const pending = useRef<RTCIceCandidateInit[]>([]);
   const iceRef = useRef<RTCIceServer[]>([]);
   const sharingRef = useRef(false);
   const qualityRef = useRef<QualityPreset>('standard');
   const micEnabledRef = useRef(true);
-  const restartCount = useRef(0);
-  const restartTimer = useRef<number | undefined>(undefined);
-  const discTimer = useRef<number | undefined>(undefined);
-  const relayOnly = useRef(false);
   const clientRef = useRef<SignalClient | null>(null);
   const tokenRef = useRef<string | null>(null);
 
   const send = (m: Parameters<SignalClient['send']>[0]) => clientRef.current?.send(m);
 
-  const closePeer = useCallback(() => {
-    clearTimeout(restartTimer.current);
-    clearTimeout(discTimer.current);
-    const pc = pcRef.current;
-    pcRef.current = null;
-    if (pc) { pc.onicecandidate = null; pc.oniceconnectionstatechange = null; pc.close(); }
-    pending.current = [];
+  const closeLink = useCallback((role: ReceiverRole) => {
+    const l = links.current.get(role);
+    if (!l) return;
+    clearTimeout(l.restartTimer); clearTimeout(l.discTimer);
+    l.pc.onicecandidate = null; l.pc.oniceconnectionstatechange = null; l.pc.close();
+    links.current.delete(role);
+    setConnected((c) => ({ ...c, [role]: false }));
   }, []);
+  const closePeer = useCallback(() => { for (const r of [...links.current.keys()]) closeLink(r); }, [closeLink]);
 
   const refreshDevices = useCallback(async () => {
     const list = await navigator.mediaDevices.enumerateDevices();
@@ -104,75 +112,92 @@ export default function SharePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshDevices, muted]);
 
-  // ---------- WebRTC (sender is always the offerer) ----------
-  const createPeer = useCallback(async () => {
+  // ---------- WebRTC (sender is always the offerer, one connection per receiver) ----------
+  const videoSender = (l: Link) => l.pc.getSenders().find((x) => x.track?.kind === 'video');
+
+  const applyEncoding = async (l: Link) => {
+    const sender = videoSender(l);
+    if (!sender) return;
+    await applyBitrate(sender, qualityRef.current);
+    const p = sender.getParameters();
+    if (!p.encodings?.length) return;
+    p.encodings[0].scaleResolutionDownBy = l.scale;
+    p.encodings[0].maxBitrate = Math.round(QUALITY_PRESETS[qualityRef.current].maxBitrate / (l.scale * l.scale));
+    await sender.setParameters(p).catch(() => {});
+  };
+
+  const createPeer = useCallback(async (role: ReceiverRole, relayOnly = false) => {
     const stream = streamRef.current;
     if (!stream || !sharingRef.current) return;
-    closePeer();
+    const prev = links.current.get(role);
+    closeLink(role);
     const gen = ++genRef.current;
-    const pc = new RTCPeerConnection({ iceServers: iceRef.current, iceTransportPolicy: relayOnly.current ? 'relay' : 'all' });
-    pcRef.current = pc;
+    const pc = new RTCPeerConnection({ iceServers: iceRef.current, iceTransportPolicy: relayOnly ? 'relay' : 'all' });
+    const l: Link = { pc, gen, pending: [], restartCount: prev?.restartCount ?? 0, relayOnly, scale: prev?.scale ?? 1 };
+    links.current.set(role, l);
     stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-    pc.onicecandidate = (e) => send({ type: 'signal', gen, candidate: e.candidate ? e.candidate.toJSON() : null });
-    pc.oniceconnectionstatechange = () => onIceState(pc);
+    pc.onicecandidate = (e) => send({ type: 'signal', gen, to: role, candidate: e.candidate ? e.candidate.toJSON() : null });
+    pc.oniceconnectionstatechange = () => onIceState(role, l);
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    send({ type: 'signal', gen, description: pc.localDescription!.toJSON() });
-    await applyBitrate(pc.getSenders().find((s) => s.track?.kind === 'video'), qualityRef.current);
+    send({ type: 'signal', gen, to: role, description: pc.localDescription!.toJSON() });
+    await applyEncoding(l);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [closePeer]);
+  }, [closeLink]);
 
-  const iceRestart = useCallback(async () => {
-    const pc = pcRef.current;
-    if (!pc || !sharingRef.current) return;
-    restartCount.current += 1;
-    if (restartCount.current === 3 && !relayOnly.current) {
-      relayOnly.current = true; // TURN fallback: retry through the relay only
-      await createPeer();
-      return;
-    }
+  const iceRestart = useCallback(async (role: ReceiverRole) => {
+    const l = links.current.get(role);
+    if (!l || !sharingRef.current) return;
+    l.restartCount += 1;
+    if (l.restartCount === 3 && !l.relayOnly) { await createPeer(role, true); return; } // TURN fallback: relay only
     try {
-      pc.restartIce();
-      const offer = await pc.createOffer({ iceRestart: true });
-      await pc.setLocalDescription(offer);
-      send({ type: 'signal', gen: genRef.current, description: pc.localDescription!.toJSON() });
-    } catch { await createPeer(); }
+      l.pc.restartIce();
+      const offer = await l.pc.createOffer({ iceRestart: true });
+      await l.pc.setLocalDescription(offer);
+      send({ type: 'signal', gen: l.gen, to: role, description: l.pc.localDescription!.toJSON() });
+    } catch { await createPeer(role, l.relayOnly); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [createPeer]);
 
-  const scheduleRestart = useCallback(() => {
-    clearTimeout(restartTimer.current);
-    const d = RESTART_DELAYS[Math.min(restartCount.current, RESTART_DELAYS.length - 1)];
-    restartTimer.current = window.setTimeout(iceRestart, d);
+  const scheduleRestart = useCallback((role: ReceiverRole) => {
+    const l = links.current.get(role);
+    if (!l) return;
+    clearTimeout(l.restartTimer);
+    const d = RESTART_DELAYS[Math.min(l.restartCount, RESTART_DELAYS.length - 1)];
+    l.restartTimer = window.setTimeout(() => iceRestart(role), d);
   }, [iceRestart]);
 
-  function onIceState(pc: RTCPeerConnection) {
-    if (pc !== pcRef.current) return;
-    const st = pc.iceConnectionState;
+  function onIceState(role: ReceiverRole, l: Link) {
+    if (links.current.get(role) !== l) return;
+    const st = l.pc.iceConnectionState;
     if (st === 'connected' || st === 'completed') {
-      clearTimeout(discTimer.current); clearTimeout(restartTimer.current);
-      restartCount.current = 0;
+      clearTimeout(l.discTimer); clearTimeout(l.restartTimer);
+      l.restartCount = 0;
+      setConnected((c) => ({ ...c, [role]: true }));
       setNotice('');
     } else if (st === 'disconnected') {
-      setNotice('Connection interrupted. Attempting to reconnect…');
-      clearTimeout(discTimer.current);
-      discTimer.current = window.setTimeout(() => { if (pc.iceConnectionState === 'disconnected') scheduleRestart(); }, 3000);
+      setConnected((c) => ({ ...c, [role]: false }));
+      if (role === 'viewer') setNotice('Connection interrupted. Attempting to reconnect…');
+      clearTimeout(l.discTimer);
+      l.discTimer = window.setTimeout(() => { if (l.pc.iceConnectionState === 'disconnected') scheduleRestart(role); }, 3000);
     } else if (st === 'failed') {
-      setNotice('Connection interrupted. Attempting to reconnect…');
-      scheduleRestart();
+      setConnected((c) => ({ ...c, [role]: false }));
+      if (role === 'viewer') setNotice('Connection interrupted. Attempting to reconnect…');
+      scheduleRestart(role);
     }
   }
 
   const handleSignal = async (m: Extract<ServerMessage, { type: 'signal' }>) => {
-    const pc = pcRef.current;
-    if (!pc || m.gen !== genRef.current) return;
+    if (m.from === 'sender') return;
+    const l = links.current.get(m.from);
+    if (!l || m.gen !== l.gen) return;
     if (m.description?.type === 'answer') {
-      if (pc.signalingState !== 'have-local-offer') return;
-      await pc.setRemoteDescription(m.description);
-      for (const c of pending.current.splice(0)) await pc.addIceCandidate(c).catch(() => {});
-    } else if (m.candidate !== undefined) {
-      if (m.candidate === null) return;
-      if (pc.remoteDescription) await pc.addIceCandidate(m.candidate).catch(() => {});
-      else pending.current.push(m.candidate);
+      if (l.pc.signalingState !== 'have-local-offer') return;
+      await l.pc.setRemoteDescription(m.description);
+      for (const c of l.pending.splice(0)) await l.pc.addIceCandidate(c).catch(() => {});
+    } else if (m.candidate) {
+      if (l.pc.remoteDescription) await l.pc.addIceCandidate(m.candidate).catch(() => {});
+      else l.pending.push(m.candidate);
     }
   };
 
@@ -185,7 +210,8 @@ export default function SharePage() {
       void deviceId; void facingMode;
       await vt.applyConstraints(rest).catch(() => {});
     }
-    await applyBitrate(pcRef.current?.getSenders().find((s) => s.track?.kind === 'video'), q);
+    for (const l of links.current.values()) await applyEncoding(l);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // ---------- signalling ----------
@@ -201,7 +227,7 @@ export default function SharePage() {
           micEnabledRef.current = m.session.microphoneEnabled;
           qualityRef.current = m.session.quality;
           setQuality(m.session.quality);
-          setViewerPresent(m.peerPresent);
+          setPresent({ viewer: m.peers.includes('viewer'), obs: m.peers.includes('obs') });
           setPhase('ready');
           setPinError('');
           // Network recovery (socket re-joined while still sharing): resume. Never after an explicit stop.
@@ -214,13 +240,14 @@ export default function SharePage() {
           else if (m.code === 'invalid_link') setPhase('invalid');
           else if (m.code === 'role_conflict') { setPhase('invalid'); setError('This invitation was opened on another device or tab. Sharing stopped here.'); stopSharing(true); }
           break;
-        case 'peer-joined': setViewerPresent(true); break;
-        case 'peer-left': setViewerPresent(false); setLive(false); closePeer(); break;
-        case 'start': relayOnly.current = Boolean(m.relayOnly); restartCount.current = 0; await createPeer(); break;
-        case 'restart': scheduleRestart(); break;
+        case 'peer-joined': if (m.role !== 'sender') setPresent((p) => ({ ...p, [m.role]: true })); break;
+        case 'peer-left': if (m.role !== 'sender') { setPresent((p) => ({ ...p, [m.role]: false })); closeLink(m.role); } break;
+        case 'start': { const prev = links.current.get(m.peer); if (prev) prev.restartCount = 0; await createPeer(m.peer); break; }
+        case 'restart': scheduleRestart(m.peer); break;
         case 'signal': await handleSignal(m); break;
         case 'quality': await applyQuality(m.quality); break;
-        case 'state': setLive(m.connectionState === 'live'); if (m.connectionState === 'live') setNotice(''); break;
+        case 'scale': { const l = links.current.get(m.peer); if (l) { l.scale = m.factor; await applyEncoding(l); } break; }
+        case 'state': if (m.connectionState === 'live') setNotice(''); break;
         case 'session-ended': setPhase('ended'); stopSharing(true); client.close(); break;
       }
     }, setSocket);
@@ -262,14 +289,12 @@ export default function SharePage() {
     setError('');
     sharingRef.current = true;
     setSharing(true);
-    relayOnly.current = false;
     send({ type: 'ready' });
   };
 
   function stopSharing(silent = false) {
     sharingRef.current = false;
     setSharing(false);
-    setLive(false);
     setNotice('');
     closePeer();
     stopStream(streamRef.current);
@@ -290,7 +315,11 @@ export default function SharePage() {
       watchTrack(nt);
       if (old) s.removeTrack(old);
       s.addTrack(nt);
-      await pcRef.current?.getSenders().find((x) => x.track?.kind === 'video' || (x.track === null && old))?.replaceTrack(nt);
+      for (const l of links.current.values()) {
+        const snd = l.pc.getSenders().find((x) => x.track?.kind === 'video' || (x.track === null && old));
+        await snd?.replaceTrack(nt);
+        await applyEncoding(l);
+      }
       attachPreview(s);
       setCamId(nt.getSettings().deviceId ?? '');
       setFacingUser((nt.getSettings().facingMode ?? (facing ?? 'user')) !== 'environment');
@@ -321,7 +350,7 @@ export default function SharePage() {
       old?.stop();
       if (old) s.removeTrack(old);
       s.addTrack(nt);
-      await pcRef.current?.getSenders().find((x) => x.track?.kind === 'audio' || x.track === null)?.replaceTrack(nt);
+      for (const l of links.current.values()) await l.pc.getSenders().find((x) => x.track?.kind === 'audio')?.replaceTrack(nt);
       setMicId(deviceId);
     } catch (e) { setError(mediaErrorMessage(e)); }
   };
@@ -382,12 +411,25 @@ export default function SharePage() {
             </div>
           </div>
         )}
-        <div className="absolute left-3 top-3 flex items-center gap-2 rounded-full bg-black/50 px-3 py-1 text-xs text-white backdrop-blur">
-          <span className={`h-2 w-2 rounded-full ${live ? 'bg-emerald-400' : viewerPresent ? 'bg-amber-400' : 'bg-slate-400'}`} />
-          {live ? 'Viewer connected' : viewerPresent ? 'Viewer waiting' : 'Viewer not connected'}
+        <div className="absolute left-3 top-3 flex flex-col items-start gap-1.5">
+          <div className="flex items-center gap-2 rounded-full bg-black/50 px-3 py-1 text-xs text-white backdrop-blur">
+            <span className={`h-2 w-2 rounded-full ${connected.viewer ? 'bg-emerald-400' : present.viewer ? 'bg-amber-400' : 'bg-slate-400'}`} />
+            {connected.viewer ? 'Viewer connected' : present.viewer ? 'Viewer waiting' : 'Viewer not connected'}
+          </div>
+          {(connected.obs || present.obs) && (
+            <div className="flex items-center gap-2 rounded-full bg-red-600/90 px-3 py-1 text-xs font-medium text-white">
+              <Radio className="h-3.5 w-3.5" /> Broadcast view (OBS) {connected.obs ? 'connected' : 'waiting'}
+            </div>
+          )}
         </div>
       </div>
 
+      {info?.obsEnabled && (
+        <div className="mt-3 flex items-start gap-2 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-800 ring-1 ring-red-200">
+          <Radio className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>This session has a broadcast view enabled. Your video may be shown through OBS in a live production or presentation by {info.organization}.</span>
+        </div>
+      )}
       {notice && <div className="mt-3 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-800 ring-1 ring-amber-200">{notice}</div>}
       {error && <div className="mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700 ring-1 ring-red-200">{error}</div>}
 
