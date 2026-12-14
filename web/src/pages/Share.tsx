@@ -282,11 +282,16 @@ export default function SharePage() {
     clientRef.current?.rejoin({ type: 'join', sessionId: id, token: tokenRef.current, pin, device: deviceInfo() });
   };
 
-  const pipSupported = typeof document !== 'undefined' && document.pictureInPictureEnabled === true;
+  // Standard Picture-in-Picture, with the older Safari (iPhone) API as a fallback.
+  type WebkitVideo = HTMLVideoElement & { webkitSupportsPresentationMode?: (m: string) => boolean; webkitSetPresentationMode?: (m: string) => void; webkitPresentationMode?: string };
+  const webkitPip = (v: WebkitVideo | null) => !!v?.webkitSupportsPresentationMode?.('picture-in-picture');
+  const pipSupported = typeof document !== 'undefined' && (document.pictureInPictureEnabled === true || webkitPip(videoRef.current));
   const toggleFloating = async () => {
+    const v = videoRef.current as WebkitVideo | null;
     try {
       if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else await videoRef.current?.requestPictureInPicture();
+      else if (v?.requestPictureInPicture && document.pictureInPictureEnabled) await v.requestPictureInPicture();
+      else if (webkitPip(v)) v!.webkitSetPresentationMode!(v!.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
     } catch { setNotice('The floating window is not available in this browser.'); }
   };
 
