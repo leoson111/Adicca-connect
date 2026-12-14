@@ -24,6 +24,9 @@ const schema = z.object({
   // Login attempts per IP per 15 minutes.
   LOGIN_RATE_LIMIT: z.coerce.number().int().min(1).default(10),
   DISPLAY_TIMEZONE: z.string().default('Asia/Kuala_Lumpur'),
+  // Extra WebSocket origins to accept (comma separated). Only for proxies that rewrite
+  // the Origin header, such as GitHub Codespaces port forwarding. Leave empty in production.
+  EXTRA_WS_ORIGINS: z.string().default('').transform((v) => v.split(',').map((s) => s.trim()).filter(Boolean)),
 });
 
 export type Config = z.infer<typeof schema>;

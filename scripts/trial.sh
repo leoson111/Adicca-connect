@@ -35,7 +35,12 @@ if [ -z "${DATABASE_URL:-}" ]; then
   export DATABASE_URL="postgresql://postgres@localhost:$PGPORT_TRIAL/adicca"
 fi
 if [ ! -d node_modules ]; then npm ci; fi
-if [ ! -f web/dist/index.html ] || [ ! -f server/dist/index.js ]; then npm run build; fi
+# Rebuild whenever the code changed (for example after git pull).
+REV="$(git rev-parse HEAD 2>/dev/null || echo none)"
+if [ ! -f web/dist/index.html ] || [ ! -f server/dist/index.js ] || [ "$(cat .trial-build-rev 2>/dev/null)" != "$REV" ]; then
+  echo "==> Building (about 30 seconds)"
+  npm run build >/dev/null && echo "$REV" > .trial-build-rev
+fi
 (cd server && npx prisma migrate deploy)
 
 if [ -n "${CODESPACE_NAME:-}" ]; then
@@ -62,4 +67,5 @@ echo "============================================================"
 echo
 
 cd server
-PUBLIC_URL="$PUBLIC_URL" NODE_ENV=production TRUST_PROXY=true STATIC_DIR="$(pwd)/../web/dist" PORT=8080 node dist/index.js
+# Codespaces port forwarding presents WebSocket requests with Origin http://localhost:8080.
+EXTRA_WS_ORIGINS="http://localhost:8080" PUBLIC_URL="$PUBLIC_URL" NODE_ENV=production TRUST_PROXY=true STATIC_DIR="$(pwd)/../web/dist" PORT=8080 node dist/index.js

@@ -81,7 +81,7 @@ export async function buildApp({ config, db = createDb(config.DATABASE_URL) }: {
   app.get('/ws', { websocket: true }, (socket, req) => {
     const origin = req.headers.origin;
     const devOk = config.NODE_ENV !== 'production' && origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
-    if (origin !== publicOrigin && !devOk) {
+    if (origin !== publicOrigin && !devOk && !(origin && config.EXTRA_WS_ORIGINS.includes(origin))) {
       app.log.warn({ origin }, 'websocket origin rejected');
       socket.close(4003, 'origin');
       return;
