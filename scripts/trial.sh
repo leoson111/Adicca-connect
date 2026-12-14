@@ -58,7 +58,7 @@ export SUPER_ADMIN_PASSWORD="${SUPER_ADMIN_PASSWORD:-$(cat "$PASS_FILE")}"
 
 echo
 echo "============================================================"
-echo " ADICCA Connect trial"
+echo " CIDB KYC trial"
 echo " Dashboard:  ${PUBLIC_URL}/admin"
 echo " Email:      ${SUPER_ADMIN_EMAIL}"
 echo " Password:   ${SUPER_ADMIN_PASSWORD}"

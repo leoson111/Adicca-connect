@@ -1,9 +1,9 @@
 {
-  "name": "ADICCA Connect trial",
+  "name": "CIDB KYC trial",
   "image": "mcr.microsoft.com/devcontainers/javascript-node:22",
   "forwardPorts": [8080],
   "portsAttributes": {
-    "8080": { "label": "ADICCA Connect", "onAutoForward": "notify" }
+    "8080": { "label": "CIDB KYC", "onAutoForward": "notify" }
   },
   "postCreateCommand": "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && npm ci && npm run build",
   "hostRequirements": { "cpus": 2 }

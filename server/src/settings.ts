@@ -3,7 +3,7 @@ import type { Db } from './db.js';
 
 // Non-secret, editable settings. Secrets never go here; they stay in environment variables.
 export const settingsSchema = z.object({
-  organizationName: z.string().trim().min(1).max(80).default('ADICCA'),
+  organizationName: z.string().trim().min(1).max(80).default('CIDB KYC'),
   defaultQuality: z.enum(['low', 'standard', 'high', 'max']).default('standard'),
   defaultInviteExpirySec: z.number().int().min(300).max(7 * 86400).default(3600),
   defaultMaxDurationSec: z.number().int().min(300).max(24 * 3600).default(7200),

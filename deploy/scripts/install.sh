@@ -33,7 +33,7 @@ TURN_DOMAIN=${TURN_DOMAIN}
 PUBLIC_IP=${PUBLIC_IP}
 LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL}
 PUBLIC_URL=https://${APP_DOMAIN}
-ORGANIZATION_NAME=${ORGANIZATION_NAME:-ADICCA}
+ORGANIZATION_NAME="${ORGANIZATION_NAME:-CIDB KYC}"
 SUPER_ADMIN_EMAIL=${ADMIN_EMAIL}
 SUPER_ADMIN_PASSWORD=${ADMIN_PASSWORD}
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
@@ -77,7 +77,7 @@ sleep 5
 docker compose ps
 echo
 echo "============================================================"
-echo " ADICCA Connect is running at https://${APP_DOMAIN}/admin"
+echo " CIDB KYC is running at https://${APP_DOMAIN}/admin"
 echo " Sign in as:     ${SUPER_ADMIN_EMAIL}"
 echo " Password:       ${SUPER_ADMIN_PASSWORD}"
 echo " (stored in $(pwd)/.env)"

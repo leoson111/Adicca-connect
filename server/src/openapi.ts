@@ -33,7 +33,7 @@ export function openapiDocument(serverUrl: string) {
   }
   return {
     openapi: '3.1.0',
-    info: { title: 'ADICCA Connect API', version: '1.0.0', description: 'REST API for ADICCA Connect. Real-time signalling uses the WebSocket endpoint /ws (see docs/signalling-protocol.md).' },
+    info: { title: 'CIDB KYC API', version: '1.0.0', description: 'REST API for CIDB KYC. Real-time signalling uses the WebSocket endpoint /ws (see docs/signalling-protocol.md).' },
     servers: [{ url: serverUrl }],
     components: {
       securitySchemes: {

@@ -10,7 +10,7 @@ export function Logo({ dark = false, compact = false }: { dark?: boolean; compac
       </div>
       {!compact && (
         <div className={`whitespace-nowrap text-[15px] font-semibold tracking-wide ${dark ? 'text-white' : 'text-navy-900 dark:text-white'}`}>
-          ADICCA <span className="text-brand-500">CONNECT</span>
+          CIDB <span className="text-brand-500">KYC</span>
         </div>
       )}
     </div>

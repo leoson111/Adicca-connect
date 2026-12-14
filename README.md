@@ -1,4 +1,4 @@
-# ADICCA Connect
+# CIDB KYC (ADICCA Connect)
 
 Private, real-time remote camera streaming. A guest opens a secure invitation link,
 previews their camera, and presses **Start Sharing**. An authorised viewer sees the
