@@ -1,0 +1,55 @@
+# ADICCA Connect production stack.
+# nginx and coturn use host networking: coturn needs a large UDP port range, and
+# nginx shares port 443 between the web app and TURN-over-TLS (routed by hostname).
+name: adicca-connect
+
+services:
+  app:
+    build: ..
+    image: adicca-connect:latest
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 8080
+      TRUST_PROXY: "true"
+    ports:
+      - "127.0.0.1:8080:8080"   # only nginx (on the host) can reach it
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  nginx:
+    image: nginx:stable-alpine
+    network_mode: host
+    environment:
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx
+      APP_DOMAIN: ${APP_DOMAIN}
+      TURN_DOMAIN: ${TURN_DOMAIN}
+    volumes:
+      - ./nginx/nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - ./data/certbot-www:/var/www/certbot:ro
+    depends_on: [app]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "--no-check-certificate", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  coturn:
+    image: coturn/coturn:latest
+    network_mode: host
+    user: "0"   # needs to read the Let's Encrypt private key
+    volumes:
+      - ./data/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    restart: unless-stopped
