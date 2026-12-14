@@ -4,15 +4,8 @@ import type { ConnectionState, Lifecycle } from '../../../shared/protocol';
 
 export function Logo({ dark = false, compact = false }: { dark?: boolean; compact?: boolean }) {
   return (
-    <div className="flex items-center gap-2 select-none">
-      <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-brand-400 to-brand-600 shadow-sm">
-        <div className="h-3 w-3 rounded-full border-2 border-white" />
-      </div>
-      {!compact && (
-        <div className={`whitespace-nowrap text-[15px] font-semibold tracking-wide ${dark ? 'text-white' : 'text-navy-900 dark:text-white'}`}>
-          CIDB <span className="text-brand-500">KYC</span>
-        </div>
-      )}
+    <div className={`select-none whitespace-nowrap font-semibold tracking-wide ${compact ? 'text-xs' : 'text-[15px]'} ${dark ? 'text-white' : 'text-navy-900 dark:text-white'}`}>
+      {compact ? <span className="text-brand-500">KYC</span> : <>CIDB <span className="text-brand-500">KYC</span></>}
     </div>
   );
 }
