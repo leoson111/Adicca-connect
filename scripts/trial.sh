@@ -6,23 +6,33 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export DATABASE_URL="${DATABASE_URL:-postgresql://postgres:postgres@localhost:5432/adicca}"
-
-# Start the local PostgreSQL that the codespace installs, and create the database once.
-db_up() { (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; }
-if ! db_up; then
-  if ! command -v pg_ctlcluster >/dev/null 2>&1 && ! [ -d /usr/lib/postgresql ]; then
+# Database: unless DATABASE_URL is given, run a private PostgreSQL as the current user
+# (no sudo, no password) on port 5433, with its data in ~/.adicca-pg.
+if [ -z "${DATABASE_URL:-}" ]; then
+  PGPORT_TRIAL=5433
+  PGDATA_TRIAL="$HOME/.adicca-pg"
+  PGBIN="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
+  if [ -z "$PGBIN" ]; then
     echo "==> Installing PostgreSQL (first run only, about 1 minute)"
-    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql >/dev/null
+    if ! { sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql >/dev/null; }; then
+      echo "!! PostgreSQL is not installed and could not be installed without a password."
+      echo "   Delete this codespace and create a new one from the repository page."
+      exit 1
+    fi
+    PGBIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
   fi
-  echo "==> Starting PostgreSQL"
-  sudo service postgresql start >/dev/null
-  for _ in $(seq 1 30); do db_up && break; sleep 1; done
-fi
-if [[ "$DATABASE_URL" == postgresql://postgres:postgres@localhost:5432/adicca ]] && [ -S /var/run/postgresql/.s.PGSQL.5432 ] && command -v sudo >/dev/null; then
-  sudo -u postgres psql -q -c "ALTER USER postgres PASSWORD 'postgres'" >/dev/null
-  sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='adicca'" | grep -q 1 || \
-    sudo -u postgres createdb adicca
+  if [ ! -f "$PGDATA_TRIAL/PG_VERSION" ]; then
+    echo "==> Creating the trial database"
+    "$PGBIN/initdb" -D "$PGDATA_TRIAL" -U postgres --auth=trust -E UTF8 >/dev/null
+  fi
+  if ! (exec 3<>/dev/tcp/127.0.0.1/$PGPORT_TRIAL) 2>/dev/null; then
+    echo "==> Starting PostgreSQL"
+    "$PGBIN/pg_ctl" -D "$PGDATA_TRIAL" -l "$PGDATA_TRIAL/server.log" -w \
+      -o "-p $PGPORT_TRIAL -k /tmp -c listen_addresses=localhost" start >/dev/null
+  fi
+  "$PGBIN/psql" -h localhost -p $PGPORT_TRIAL -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='adicca'" postgres | grep -q 1 || \
+    "$PGBIN/createdb" -h localhost -p $PGPORT_TRIAL -U postgres adicca
+  export DATABASE_URL="postgresql://postgres@localhost:$PGPORT_TRIAL/adicca"
 fi
 if [ ! -d node_modules ]; then npm ci; fi
 if [ ! -f web/dist/index.html ] || [ ! -f server/dist/index.js ]; then npm run build; fi
