@@ -28,7 +28,7 @@ Nothing is recorded: no video, audio or frames are stored anywhere.
 
 ## Try it free in GitHub Codespaces
 
-1. On this repository's GitHub page, click **Code → Codespaces → Create codespace on main**. Wait about 2 minutes for setup to finish.
+1. On this repository's GitHub page, click **Code → Codespaces → Create codespace on main**. Wait about 3 minutes for setup to finish. (If you made a codespace before Dec 15, 2026, delete it and create a new one.)
 2. In the terminal at the bottom, run:
    ```bash
    ./scripts/trial.sh

@@ -7,6 +7,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export DATABASE_URL="${DATABASE_URL:-postgresql://postgres:postgres@localhost:5432/adicca}"
+
+# Start the local PostgreSQL that the codespace installs, and create the database once.
+db_up() { (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; }
+if ! db_up; then
+  if ! command -v pg_ctlcluster >/dev/null 2>&1 && ! [ -d /usr/lib/postgresql ]; then
+    echo "==> Installing PostgreSQL (first run only, about 1 minute)"
+    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql >/dev/null
+  fi
+  echo "==> Starting PostgreSQL"
+  sudo service postgresql start >/dev/null
+  for _ in $(seq 1 30); do db_up && break; sleep 1; done
+fi
+if [[ "$DATABASE_URL" == postgresql://postgres:postgres@localhost:5432/adicca ]] && [ -S /var/run/postgresql/.s.PGSQL.5432 ] && command -v sudo >/dev/null; then
+  sudo -u postgres psql -q -c "ALTER USER postgres PASSWORD 'postgres'" >/dev/null
+  sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='adicca'" | grep -q 1 || \
+    sudo -u postgres createdb adicca
+fi
 if [ ! -d node_modules ]; then npm ci; fi
 if [ ! -f web/dist/index.html ] || [ ! -f server/dist/index.js ]; then npm run build; fi
 (cd server && npx prisma migrate deploy)
