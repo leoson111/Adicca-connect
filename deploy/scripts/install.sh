@@ -10,17 +10,31 @@ cd "$(dirname "$0")/.."
 ADMIN_EMAIL="${ADMIN_EMAIL:-$LETSENCRYPT_EMAIL}"
 PUBLIC_IP="${PUBLIC_IP:-$(curl -4 -fsS https://api.ipify.org || hostname -I | awk '{print $1}')}"
 
+echo "==> Checking DNS"
+for d in "$APP_DOMAIN" "$TURN_DOMAIN"; do
+  got="$(getent ahostsv4 "$d" | awk '{print $1; exit}')"
+  if [ "$got" != "$PUBLIC_IP" ]; then
+    echo "!! $d points to '${got:-nothing}' but this server is $PUBLIC_IP."
+    echo "   Add or fix the DNS A record, wait a few minutes, then run this again."
+    exit 1
+  fi
+done
+
 echo "==> Installing Docker and firewall"
 if ! command -v docker >/dev/null; then curl -fsSL https://get.docker.com | sh; fi
 apt-get install -y ufw >/dev/null
-ufw allow OpenSSH
-ufw allow 80/tcp
-ufw allow 443/tcp
-ufw allow 3478/tcp
-ufw allow 3478/udp
-ufw allow 5349/tcp
-ufw allow 49160:59999/udp
-ufw --force enable
+# On a server shared with other software, SKIP_FIREWALL=1 leaves an inactive firewall
+# inactive (so nothing else gets blocked). An active firewall always gets our rules added.
+if ufw status | grep -q "Status: active" || [ "${SKIP_FIREWALL:-0}" != "1" ]; then
+  ufw allow OpenSSH
+  ufw allow 80/tcp
+  ufw allow 443/tcp
+  ufw allow 3478/tcp
+  ufw allow 3478/udp
+  ufw allow 5349/tcp
+  ufw allow 49160:59999/udp
+fi
+if [ "${SKIP_FIREWALL:-0}" != "1" ]; then ufw --force enable; else echo "   Firewall state left unchanged (SKIP_FIREWALL=1)"; fi
 
 echo "==> Writing .env"
 if [ ! -f .env ]; then
