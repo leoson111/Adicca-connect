@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { Camera, Mic, MicOff, Radio, ShieldCheck, Square, SwitchCamera, Video } from 'lucide-react';
+import { Camera, Mic, MicOff, PictureInPicture2, Radio, ShieldCheck, Square, SwitchCamera, Video } from 'lucide-react';
 import { QUALITY_PRESETS, type PublicSessionInfo, type QualityPreset, type ReceiverRole, type ServerMessage } from '../../../shared/protocol';
 import { SignalClient, type SocketStatus } from '../lib/signalling';
 import { takeToken } from '../lib/token';
@@ -282,6 +282,14 @@ export default function SharePage() {
     clientRef.current?.rejoin({ type: 'join', sessionId: id, token: tokenRef.current, pin, device: deviceInfo() });
   };
 
+  const pipSupported = typeof document !== 'undefined' && document.pictureInPictureEnabled === true;
+  const toggleFloating = async () => {
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await videoRef.current?.requestPictureInPicture();
+    } catch { setNotice('The floating window is not available in this browser.'); }
+  };
+
   const startSharing = async () => {
     let s = streamRef.current;
     if (!s || s.getVideoTracks()[0]?.readyState !== 'live') s = await openCamera({ camId: camId || undefined, micId: micId || undefined });
@@ -293,6 +301,7 @@ export default function SharePage() {
   };
 
   function stopSharing(silent = false) {
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
     sharingRef.current = false;
     setSharing(false);
     setNotice('');
@@ -459,6 +468,15 @@ export default function SharePage() {
           {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />} {muted ? 'Unmute' : 'Mute'}
         </Button>
       </div>
+
+      {sharing && pipSupported && (
+        <div className="mt-3">
+          <Button variant="secondary" className="w-full" onClick={toggleFloating}>
+            <PictureInPicture2 className="h-4 w-4" /> Small floating window
+          </Button>
+          <p className="mt-1.5 text-center text-xs text-slate-500">Keeps your camera preview on top while you use other windows. Some phones pause the camera when you leave the browser.</p>
+        </div>
+      )}
 
       <p className="mt-6 flex items-start gap-2 text-xs leading-relaxed text-slate-500">
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-brand-500" />
