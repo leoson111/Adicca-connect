@@ -9,14 +9,21 @@ events { worker_connections 4096; }
 # everything else -> the HTTPS site below
 stream {
   map $ssl_preread_server_name $upstream {
-    ${TURN_DOMAIN}  127.0.0.1:5349;
+    ${TURN_DOMAIN}  127.0.0.1:5350;
     default         127.0.0.1:8443;
   }
+  # Public entry. Passes the real client address on with the PROXY protocol.
   server {
     listen 443;
     ssl_preread on;
     proxy_pass $upstream;
-    proxy_protocol_timeout 5s;
+    proxy_protocol on;
+    proxy_connect_timeout 5s;
+  }
+  # TURN path: remove the PROXY protocol header again, because coturn expects plain TLS.
+  server {
+    listen 127.0.0.1:5350 proxy_protocol;
+    proxy_pass 127.0.0.1:5349;
     proxy_connect_timeout 5s;
   }
 }
