@@ -12,7 +12,7 @@ PUBLIC_IP="${PUBLIC_IP:-$(curl -4 -fsS https://api.ipify.org || hostname -I | aw
 
 echo "==> Checking DNS"
 for d in "$APP_DOMAIN" "$TURN_DOMAIN"; do
-  got="$(getent ahostsv4 "$d" | awk '{print $1; exit}')"
+  got="$(getent ahostsv4 "$d" 2>/dev/null | awk '{print $1; exit}' || true)"
   if [ "$got" != "$PUBLIC_IP" ]; then
     echo "!! $d points to '${got:-nothing}' but this server is $PUBLIC_IP."
     echo "   Add or fix the DNS A record, wait a few minutes, then run this again."
